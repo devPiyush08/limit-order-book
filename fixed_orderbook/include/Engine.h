@@ -29,7 +29,6 @@ public:
           feed_(cfg_.midPrice, 1.0, cfg_.targetOps)
     {
         book_.onTrade([this](const Trade& t) {
-            ops_.increment();
             if (cfg_.verbose) {
                 std::cout << "[TRADE] " << t.symbol
                           << " px=" << (t.price/100.0)
@@ -40,7 +39,9 @@ public:
         });
 
         feed_.onEvent([this](const FeedEvent& ev) {
-            while (!queue_.push(ev)) { /* spin if full */ }
+            while (feed_.isRunning() && !queue_.push(ev)) {
+                std::this_thread::yield();
+            }
         });
     }
 
@@ -78,6 +79,17 @@ public:
         }
 
         feed_.stop();
+
+        // Drain any events enqueued before producer exited
+        FeedEvent ev;
+        while (queue_.pop(ev)) {
+            uint64_t t0 = nowNs();
+            processEvent(ev);
+            uint64_t t1 = nowNs();
+            latency_.record(t1 - t0);
+            ops_.increment();
+        }
+
         printFinalReport();
     }
 
@@ -89,32 +101,19 @@ private:
     ThroughputCounter ops_;
 
     SPSCQueue<FeedEvent, 65536> queue_;
-    std::vector<OrderId> liveIds_;
-    OrderId nextId_ { 1 };
 
     void processEvent(const FeedEvent& ev) {
         switch (ev.type) {
-        case FeedEvent::NEW_ORDER: {
-            OrderResult res = book_.addOrder(nextId_++, ev.side, ev.price, ev.qty);
-            if (res.status != OrderStatus::REJECTED && res.id != kInvalidOrderId)
-                liveIds_.push_back(res.id);
+        case FeedEvent::NEW_ORDER:
+            book_.addOrder(ev.orderId, ev.side, ev.price, ev.qty);
             break;
-        }
         case FeedEvent::CANCEL:
             book_.cancelOrder(ev.targetId);
-            removeLiveId(ev.targetId);
             break;
         case FeedEvent::MODIFY:
             book_.modifyOrder(ev.targetId, ev.newPrice, ev.newQty);
-            removeLiveId(ev.targetId);
             break;
         }
-    }
-
-    void removeLiveId(OrderId id) {
-        std::vector<OrderId>::iterator it =
-            std::find(liveIds_.begin(), liveIds_.end(), id);
-        if (it != liveIds_.end()) liveIds_.erase(it);
     }
 
     void printStats(int elapsed) {

@@ -64,5 +64,5 @@ public:
     uint64_t value() const { return count_.load(std::memory_order_relaxed); }
     void     reset()       { count_.store(0, std::memory_order_relaxed); }
 private:
-    std::atomic<uint64_t> count_;
+    std::atomic<uint64_t> count_ { 0 };
 };
