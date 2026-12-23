@@ -61,6 +61,16 @@ endif()
 target_link_options(test_differential PRIVATE ${LOB_SANITIZER_FLAGS})
 target_link_libraries(test_differential PRIVATE Threads::Threads)
 
+# ── Baseline Benchmark ────────────────────────────────────────────────────────
+add_executable(bench_orderbook bench/bench_orderbook.cpp)
+target_include_directories(bench_orderbook PRIVATE include)
+target_compile_options(bench_orderbook PRIVATE ${LOB_WARNINGS} ${LOB_SANITIZER_FLAGS})
+if(NOT ENABLE_ASAN_UBSAN AND NOT ENABLE_TSAN)
+    target_compile_options(bench_orderbook PRIVATE $<$<CONFIG:Release>:-O3 -march=native>)
+endif()
+target_link_options(bench_orderbook PRIVATE ${LOB_SANITIZER_FLAGS})
+target_link_libraries(bench_orderbook PRIVATE Threads::Threads)
+
 message(STATUS "Build type:        ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ standard:      ${CMAKE_CXX_STANDARD}")
 message(STATUS "ENABLE_WERROR:     ${ENABLE_WERROR}")
