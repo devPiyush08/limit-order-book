@@ -40,10 +40,22 @@ public:
                 : std::numeric_limits<Price>::min();
         }
 
+        if (type == OrderType::FOK) {
+            bool canFill = (side == Side::BUY)
+                ? hasLiquidity(asks_, side, order->price, order->qty)
+                : hasLiquidity(bids_, side, order->price, order->qty);
+            if (!canFill) {
+                order->status = OrderStatus::CANCELLED;
+                notify(*order);
+                totalOrders_++;
+                return order->id;
+            }
+        }
+
         match(order);
 
         if (!order->isFilled()) {
-            if (type == OrderType::IOC || type == OrderType::FOK) {
+            if (type == OrderType::MARKET || type == OrderType::IOC || type == OrderType::FOK) {
                 order->status = OrderStatus::CANCELLED;
                 notify(*order);
             } else {
@@ -63,12 +75,10 @@ public:
 
         if (e.side == Side::BUY) {
             PriceLevel& level = e.bidLevelIt->second;
-            level.reduceQty(order->remainingQty());
             level.removeOrder(e.listIt);
             if (level.empty()) bids_.erase(e.bidLevelIt);
         } else {
             PriceLevel& level = e.askLevelIt->second;
-            level.reduceQty(order->remainingQty());
             level.removeOrder(e.listIt);
             if (level.empty()) asks_.erase(e.askLevelIt);
         }
@@ -155,6 +165,22 @@ private:
 
     TradeCallback  tradeCallback_;
     OrderCallback  orderCallback_;
+
+    template<typename BookSide>
+    bool hasLiquidity(const BookSide& book, Side side,
+                      Price limitPrice, Quantity needed) const {
+        Quantity avail = 0;
+        for (const auto& kv : book) {
+            Price levelPx = kv.first;
+            bool crosses = (side == Side::BUY)
+                ? (limitPrice >= levelPx)
+                : (limitPrice <= levelPx);
+            if (!crosses) break;
+            if (kv.second.totalQty >= needed - avail) return true;
+            avail += kv.second.totalQty;
+        }
+        return false;
+    }
 
     void match(std::shared_ptr<Order>& aggressor) {
         if (aggressor->side == Side::BUY)
