@@ -7,6 +7,14 @@ __pycache__/
 
 # C++
 *.out
+build/
+orderbook
+tests/run_tests
+/tmp/
+
+# Archives
+*.zip
+*.tar.gz
 
 # OS
 .DS_Store
