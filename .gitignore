@@ -18,3 +18,8 @@ tests/run_tests
 
 # OS
 .DS_Store
+
+orderbook
+orderbook.exe
+output.txt
+run_tests
