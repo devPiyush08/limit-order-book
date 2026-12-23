@@ -1,5 +1,6 @@
 #pragma once
 #include "Types.h"
+#include "FlatOrderMap.h"
 #include "OrderPool.h"
 #include "PriceLevel.h"
 
@@ -13,7 +14,6 @@
 #include <optional>
 #include <sstream>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 class OrderBook {
@@ -35,10 +35,9 @@ public:
           numTicks_(numTicks > 0 ? numTicks : kDefaultNumTicks),
           maxPrice_(minPrice_ + static_cast<Price>(numTicks_ - 1)),
           bids_(numTicks_, minPrice_),
-          asks_(numTicks_, minPrice_)
-    {
-        orderIndex_.reserve(maxOrders);
-    }
+          asks_(numTicks_, minPrice_),
+          orderIndex_(maxOrders)
+    {}
 
     void onTrade(TradeCallback cb)       { tradeCallback_ = std::move(cb); }
     void onOrderUpdate(OrderCallback cb) { orderCallback_ = std::move(cb); }
@@ -52,7 +51,7 @@ public:
         if (qty == 0)              return { kInvalidOrderId, OrderStatus::REJECTED };
         if (type != OrderType::MARKET && !inPriceRange(price))
             return { kInvalidOrderId, OrderStatus::REJECTED };
-        if (orderIndex_.find(id) != orderIndex_.end())
+        if (orderIndex_.contains(id))
             return { kInvalidOrderId, OrderStatus::REJECTED };
 
         // Ensure a resting slot exists before mutating book state for LIMIT orders.
@@ -118,10 +117,10 @@ public:
     bool cancelOrder(OrderId id) {
         if (inCallback_) return false;
 
-        auto it = orderIndex_.find(id);
-        if (it == orderIndex_.end()) return false;
+        const Entry* it = orderIndex_.find(id);
+        if (!it) return false;
 
-        const Entry e = it->second;
+        const Entry e = *it;
         Order cancelled = pool_.get(e.poolIdx).order;
 
         if (e.side == Side::BUY) {
@@ -145,7 +144,7 @@ public:
         }
 
         cancelled.status = OrderStatus::CANCELLED;
-        orderIndex_.erase(it);
+        orderIndex_.erase(id);
         pool_.deallocate(e.poolIdx);
         notify(cancelled);
         return true;
@@ -155,8 +154,8 @@ public:
     OrderResult modifyOrder(OrderId id, Price newPrice, Quantity newQty) {
         if (inCallback_) return { kInvalidOrderId, OrderStatus::REJECTED };
 
-        auto it = orderIndex_.find(id);
-        if (it == orderIndex_.end()) return { kInvalidOrderId, OrderStatus::REJECTED };
+        const Entry* it = orderIndex_.find(id);
+        if (!it) return { kInvalidOrderId, OrderStatus::REJECTED };
 
         if (newQty == 0) {
             cancelOrder(id);
@@ -166,7 +165,7 @@ public:
         // Validate newPrice bounds BEFORE mutating any existing live order.
         if (!inPriceRange(newPrice)) return { kInvalidOrderId, OrderStatus::REJECTED };
 
-        const Entry e = it->second;
+        const Entry e = *it;
         Order& live = pool_.get(e.poolIdx).order;
         const Quantity oldRemaining = live.remainingQty();
 
@@ -204,7 +203,7 @@ public:
                 }
             }
         }
-        orderIndex_.erase(it);
+        orderIndex_.erase(id);
         pool_.deallocate(e.poolIdx);
 
         order.price     = newPrice;
@@ -380,9 +379,7 @@ private:
     Price       maxPrice_;
     BookSide    bids_;
     BookSide    asks_;
-    // Note: std::unordered_map::reserve() only pre-allocates buckets; inserts
-    // still allocate nodes. Zero-allocation here applies only to OrderPool & PriceLevel.
-    std::unordered_map<OrderId, Entry> orderIndex_;
+    FlatOrderMap<Entry> orderIndex_;
 
     uint64_t nextId_      { 1 };
     uint64_t totalOrders_ { 0 };
@@ -533,7 +530,9 @@ private:
                 asks_.bestIdx = idx;
             }
         }
-        orderIndex_[order.id] = e;
+        const bool inserted = orderIndex_.insert(order.id, e);
+        assert(inserted);
+        (void)inserted;
     }
 
     void notify(const Order& o) {
