@@ -2,6 +2,9 @@
 #include <cassert>
 #include <iostream>
 #include <iomanip>
+#include <sstream>
+#include <stdexcept>
+#include <vector>
 
 // ─── Simple test harness ──────────────────────────────────────────────────────
 int passed = 0, failed = 0;
@@ -133,6 +136,37 @@ TEST(ioc_order) {
     ASSERT_EQ(book.bestBid(), 0);   // IOC shouldn't rest
 }
 
+TEST(ioc_partial_fill_cancels_remainder) {
+    OrderBook book("TEST");
+    int trades = 0;
+    Quantity filled = 0;
+    book.onTrade([&](const Trade& t) { ++trades; filled += t.qty; });
+
+    book.addOrder(Side::SELL, 10000, 40);
+    book.addOrder(Side::BUY, 10000, 100, OrderType::IOC);
+
+    ASSERT_EQ(trades, 1);
+    ASSERT_EQ(filled, (Quantity)40);
+    ASSERT_EQ(book.bestAsk(), 0);
+    ASSERT_EQ(book.bestBid(), 0);
+    ASSERT(book.topBids(1).empty());
+}
+
+TEST(zero_qty_order_does_not_rest_or_trade) {
+    OrderBook book("TEST");
+    int trades = 0;
+    book.onTrade([&](const Trade&) { ++trades; });
+
+    book.addOrder(Side::BUY, 10000, 0);
+    book.addOrder(Side::SELL, 10000, 0);
+
+    ASSERT_EQ(trades, 0);
+    ASSERT_EQ(book.bestBid(), 0);
+    ASSERT_EQ(book.bestAsk(), 0);
+    ASSERT(book.topBids(1).empty());
+    ASSERT(book.topAsks(1).empty());
+}
+
 TEST(fok_all_or_nothing) {
     // (a) Insufficient liquidity (only 5 available for FOK 10) -> no fill, untouched
     {
@@ -260,6 +294,8 @@ int main() {
     RUN(price_priority);
     RUN(time_priority_fifo);
     RUN(ioc_order);
+    RUN(ioc_partial_fill_cancels_remainder);
+    RUN(zero_qty_order_does_not_rest_or_trade);
     RUN(fok_all_or_nothing);
     RUN(market_order);
     RUN(market_unfilled_does_not_rest);
