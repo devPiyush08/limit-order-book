@@ -27,7 +27,7 @@ success "Found: $GCC_VER"
 
 # ── 2. Compile tests ──────────────────────────────────────────
 info "Building test suite..."
-g++ -std=c++17 -O2 -Wall -Iinclude -pthread \
+g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Iinclude -pthread \
     tests/test_orderbook.cpp -o tests/run_tests
 success "Tests built → tests/run_tests"
 
@@ -41,7 +41,7 @@ fi
 
 # ── 4. Compile main binary ────────────────────────────────────
 info "Building main binary (Release, -O3)..."
-g++ -std=c++17 -O3 -march=native -Wall -Iinclude -pthread \
+g++ -std=c++17 -O3 -march=native -Wall -Wextra -Wpedantic -Iinclude -pthread \
     src/main.cpp -o orderbook
 success "Main binary built → ./orderbook"
 
