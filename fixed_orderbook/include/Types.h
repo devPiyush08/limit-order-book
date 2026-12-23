@@ -5,7 +5,7 @@
 
 // ─── Primitive aliases ────────────────────────────────────────────────────────
 using OrderId   = uint64_t;
-using Price     = int64_t;   // price in ticks (e.g. cents × 100)
+using Price     = int64_t;   // price in ticks (e.g. 15000 = $150.00)
 using Quantity  = uint64_t;
 using Timestamp = uint64_t;  // nanoseconds since epoch
 
@@ -20,6 +20,12 @@ enum class OrderType : uint8_t { LIMIT = 0, MARKET = 1, IOC = 2, FOK = 3 };
 // ─── Order status ────────────────────────────────────────────────────────────
 enum class OrderStatus : uint8_t {
     NEW, PARTIAL, FILLED, CANCELLED, REJECTED
+};
+
+// ─── Order result ────────────────────────────────────────────────────────────
+struct OrderResult {
+    OrderId     id     { 0 };
+    OrderStatus status { OrderStatus::REJECTED };
 };
 
 // ─── Single order ────────────────────────────────────────────────────────────

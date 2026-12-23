@@ -36,8 +36,10 @@ public:
         else                 totalQty  = 0;
     }
 
-    bool      empty()      const { return orders_.empty(); }
-    OrderList& orders()          { return orders_; }
+    bool             empty()  const { return orders_.empty(); }
+    size_t           size()   const { return orders_.size(); }
+    OrderList&       orders()       { return orders_; }
+    const OrderList& orders() const { return orders_; }
 
 private:
     OrderList orders_;

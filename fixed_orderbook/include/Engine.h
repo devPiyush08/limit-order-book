@@ -94,8 +94,9 @@ private:
     void processEvent(const FeedEvent& ev) {
         switch (ev.type) {
         case FeedEvent::NEW_ORDER: {
-            OrderId id = book_.addOrder(ev.side, ev.price, ev.qty);
-            if (id) liveIds_.push_back(id);
+            OrderResult res = book_.addOrder(ev.side, ev.price, ev.qty);
+            if (res.status != OrderStatus::REJECTED && res.id)
+                liveIds_.push_back(res.id);
             break;
         }
         case FeedEvent::CANCEL:

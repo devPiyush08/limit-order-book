@@ -29,7 +29,9 @@ TEST(basic_bid_ask) {
     book.addOrder(Side::SELL, 10100, 100);
     ASSERT_EQ(book.bestBid(), 10000);
     ASSERT_EQ(book.bestAsk(), 10100);
-    ASSERT_EQ(book.spread(),  100);
+    auto sp = book.spread();
+    ASSERT(sp.has_value());
+    ASSERT_EQ(*sp, 100);
 }
 
 TEST(full_match) {
@@ -59,7 +61,7 @@ TEST(partial_match) {
 
 TEST(cancel_order) {
     OrderBook book("TEST");
-    auto id = book.addOrder(Side::BUY, 9900, 100);
+    auto id = book.addOrder(Side::BUY, 9900, 100).id;
     ASSERT_EQ(book.bestBid(), 9900);
     bool ok = book.cancelOrder(id);
     ASSERT(ok);
@@ -70,7 +72,7 @@ TEST(cancel_level_qty_accounting) {
     // Case 1: cancel smaller order (5) from 5 + 7 at same price -> expect 7
     {
         OrderBook book("TEST");
-        auto id5 = book.addOrder(Side::BUY, 10000, 5);
+        auto id5 = book.addOrder(Side::BUY, 10000, 5).id;
         book.addOrder(Side::BUY, 10000, 7);
         ASSERT(book.cancelOrder(id5));
 
@@ -86,7 +88,7 @@ TEST(cancel_level_qty_accounting) {
     {
         OrderBook book("TEST");
         book.addOrder(Side::BUY, 10000, 5);
-        auto id7 = book.addOrder(Side::BUY, 10000, 7);
+        auto id7 = book.addOrder(Side::BUY, 10000, 7).id;
         ASSERT(book.cancelOrder(id7));
 
         auto bids = book.topBids(1);
@@ -119,8 +121,8 @@ TEST(time_priority_fifo) {
         if (o.status == OrderStatus::FILLED) filledIds.push_back(o.id);
     });
 
-    auto id1 = book.addOrder(Side::SELL, 10000, 50);
-    auto id2 = book.addOrder(Side::SELL, 10000, 50);  // same price, later
+    auto id1 = book.addOrder(Side::SELL, 10000, 50).id;
+    auto id2 = book.addOrder(Side::SELL, 10000, 50).id;  // same price, later
     book.addOrder(Side::BUY, 10000, 50);              // fills one
 
     ASSERT(!filledIds.empty());
@@ -157,14 +159,202 @@ TEST(zero_qty_order_does_not_rest_or_trade) {
     int trades = 0;
     book.onTrade([&](const Trade&) { ++trades; });
 
-    book.addOrder(Side::BUY, 10000, 0);
-    book.addOrder(Side::SELL, 10000, 0);
+    auto r1 = book.addOrder(Side::BUY, 10000, 0);
+    auto r2 = book.addOrder(Side::SELL, 10000, 0);
 
+    ASSERT(r1.status == OrderStatus::REJECTED);
+    ASSERT_EQ(r1.id, (OrderId)0);
+    ASSERT(r2.status == OrderStatus::REJECTED);
+    ASSERT_EQ(r2.id, (OrderId)0);
+    ASSERT_EQ(book.totalOrders(), (uint64_t)0);
     ASSERT_EQ(trades, 0);
     ASSERT_EQ(book.bestBid(), 0);
     ASSERT_EQ(book.bestAsk(), 0);
     ASSERT(book.topBids(1).empty());
     ASSERT(book.topAsks(1).empty());
+}
+
+TEST(order_result_statuses) {
+    OrderBook book("TEST");
+
+    auto rest = book.addOrder(Side::SELL, 10000, 50);
+    ASSERT(rest.id != 0);
+    ASSERT(rest.status == OrderStatus::NEW);
+
+    auto partialRest = book.addOrder(Side::BUY, 10000, 80);
+    ASSERT(partialRest.id != 0);
+    ASSERT(partialRest.status == OrderStatus::PARTIAL);
+
+    auto filled = book.addOrder(Side::SELL, 10000, 30);
+    ASSERT(filled.id != 0);
+    ASSERT(filled.status == OrderStatus::FILLED);
+
+    auto iocCancel = book.addOrder(Side::BUY, 9900, 10, OrderType::IOC);
+    ASSERT(iocCancel.id != 0);
+    ASSERT(iocCancel.status == OrderStatus::CANCELLED);
+
+    auto fokCancel = book.addOrder(Side::BUY, 9900, 10, OrderType::FOK);
+    ASSERT(fokCancel.id != 0);
+    ASSERT(fokCancel.status == OrderStatus::CANCELLED);
+
+    auto mktCancel = book.addOrder(Side::BUY, 0, 10, OrderType::MARKET);
+    ASSERT(mktCancel.id != 0);
+    ASSERT(mktCancel.status == OrderStatus::CANCELLED);
+}
+
+TEST(spread_edge_cases) {
+    OrderBook book("TEST");
+    ASSERT(!book.spread().has_value());
+
+    auto bidId = book.addOrder(Side::BUY, 10000, 10).id;
+    ASSERT(!book.spread().has_value());
+
+    book.addOrder(Side::SELL, 10025, 10);
+    auto sp = book.spread();
+    ASSERT(sp.has_value());
+    ASSERT_EQ(*sp, 25);
+
+    ASSERT(book.cancelOrder(bidId));
+    ASSERT(!book.spread().has_value());
+}
+
+TEST(modify_order_semantics) {
+    // Unknown ID rejected cleanly
+    {
+        OrderBook book("TEST");
+        auto res = book.modifyOrder(999, 10000, 10);
+        ASSERT(res.status == OrderStatus::REJECTED);
+        ASSERT_EQ(res.id, (OrderId)0);
+    }
+
+    // newQty == 0 cancels existing order
+    {
+        OrderBook book("TEST");
+        auto id = book.addOrder(Side::BUY, 10000, 10).id;
+        auto res = book.modifyOrder(id, 10000, 0);
+        ASSERT(res.status == OrderStatus::CANCELLED);
+        ASSERT_EQ(res.id, id);
+        ASSERT_EQ(book.bestBid(), 0);
+    }
+
+    // Qty decrease at same price preserves FIFO priority & updates totalQty
+    {
+        OrderBook book("TEST");
+        std::vector<OrderId> filledIds;
+        book.onOrderUpdate([&](const Order& o) {
+            if (o.status == OrderStatus::FILLED) filledIds.push_back(o.id);
+        });
+        auto id1 = book.addOrder(Side::SELL, 10000, 20).id;
+        auto id2 = book.addOrder(Side::SELL, 10000, 20).id;
+        auto mod = book.modifyOrder(id1, 10000, 10);
+        ASSERT_EQ(mod.id, id1);
+        ASSERT(mod.status == OrderStatus::NEW);
+        ASSERT_EQ(book.topAsks(1)[0].qty, (Quantity)30);
+
+        book.addOrder(Side::BUY, 10000, 10);
+        ASSERT(!filledIds.empty());
+        ASSERT_EQ(filledIds[0], id1);
+        ASSERT_EQ(book.topAsks(1)[0].qty, (Quantity)20);
+        (void)id2;
+    }
+
+    // Qty increase at same price loses FIFO priority, keeps same OrderId
+    {
+        OrderBook book("TEST");
+        std::vector<OrderId> filledIds;
+        book.onOrderUpdate([&](const Order& o) {
+            if (o.status == OrderStatus::FILLED) filledIds.push_back(o.id);
+        });
+        auto id1 = book.addOrder(Side::SELL, 10000, 10).id;
+        auto id2 = book.addOrder(Side::SELL, 10000, 10).id;
+        auto mod = book.modifyOrder(id1, 10000, 15);
+        ASSERT_EQ(mod.id, id1);
+        ASSERT(mod.status == OrderStatus::NEW);
+        ASSERT_EQ(book.topAsks(1)[0].qty, (Quantity)25);
+
+        book.addOrder(Side::BUY, 10000, 10);
+        ASSERT(!filledIds.empty());
+        ASSERT_EQ(filledIds[0], id2);
+    }
+
+    // Non-crossing price change moves order and keeps same OrderId
+    {
+        OrderBook book("TEST");
+        auto id = book.addOrder(Side::BUY, 10000, 10).id;
+        auto mod = book.modifyOrder(id, 10010, 12);
+        ASSERT_EQ(mod.id, id);
+        ASSERT(mod.status == OrderStatus::NEW);
+        ASSERT_EQ(book.bestBid(), 10010);
+        ASSERT_EQ(book.topBids(1)[0].qty, (Quantity)12);
+    }
+
+    // Crossing price change matches aggressively, rests remainder, keeps same OrderId
+    {
+        OrderBook book("TEST");
+        OrderId buyTradeId = 0;
+        book.onTrade([&](const Trade& t) { buyTradeId = t.buyOrderId; });
+        book.addOrder(Side::SELL, 10050, 6);
+        auto bidId = book.addOrder(Side::BUY, 10000, 10).id;
+
+        auto mod = book.modifyOrder(bidId, 10050, 10);
+        ASSERT_EQ(mod.id, bidId);
+        ASSERT(mod.status == OrderStatus::PARTIAL);
+        ASSERT_EQ(buyTradeId, bidId);
+        ASSERT_EQ(book.bestAsk(), 0);
+        ASSERT_EQ(book.bestBid(), 10050);
+        ASSERT_EQ(book.topBids(1)[0].qty, (Quantity)4);
+    }
+}
+
+TEST(callback_reentrancy_guard) {
+    // Re-entrant mutators inside callbacks are rejected cleanly without corruption
+    {
+        OrderBook book("TEST");
+        OrderStatus reAddStatus = OrderStatus::NEW;
+        bool reCancelOk = true;
+        OrderStatus reModStatus = OrderStatus::NEW;
+
+        auto askId = book.addOrder(Side::SELL, 10000, 10).id;
+        book.onTrade([&](const Trade&) {
+            reAddStatus = book.addOrder(Side::BUY, 10000, 5).status;
+            reCancelOk  = book.cancelOrder(askId);
+            reModStatus = book.modifyOrder(askId, 10010, 5).status;
+        });
+
+        book.addOrder(Side::BUY, 10000, 10);
+        ASSERT(reAddStatus == OrderStatus::REJECTED);
+        ASSERT(!reCancelOk);
+        ASSERT(reModStatus == OrderStatus::REJECTED);
+        ASSERT_EQ(book.bestBid(), 0);
+        ASSERT_EQ(book.bestAsk(), 0);
+    }
+
+    // Guard resets cleanly via RAII even if callback throws
+    {
+        OrderBook book("TEST");
+        bool throwOnce = true;
+        book.onTrade([&](const Trade&) {
+            if (throwOnce) {
+                throwOnce = false;
+                throw std::runtime_error("boom");
+            }
+        });
+
+        book.addOrder(Side::SELL, 10000, 10);
+        bool caught = false;
+        try {
+            book.addOrder(Side::BUY, 10000, 10);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        ASSERT(caught);
+
+        // Subsequent mutations must work normally
+        auto post = book.addOrder(Side::BUY, 9900, 5);
+        ASSERT(post.id != 0);
+        ASSERT(post.status == OrderStatus::NEW);
+        ASSERT_EQ(book.bestBid(), 9900);
+    }
 }
 
 TEST(fok_all_or_nothing) {
@@ -296,6 +486,10 @@ int main() {
     RUN(ioc_order);
     RUN(ioc_partial_fill_cancels_remainder);
     RUN(zero_qty_order_does_not_rest_or_trade);
+    RUN(order_result_statuses);
+    RUN(spread_edge_cases);
+    RUN(modify_order_semantics);
+    RUN(callback_reentrancy_guard);
     RUN(fok_all_or_nothing);
     RUN(market_order);
     RUN(market_unfilled_does_not_rest);

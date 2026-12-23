@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <sstream>
 #include <limits>
+#include <optional>
 
 class OrderBook {
 public:
@@ -22,8 +23,11 @@ public:
     void onTrade(TradeCallback cb)        { tradeCallback_  = std::move(cb); }
     void onOrderUpdate(OrderCallback cb)  { orderCallback_  = std::move(cb); }
 
-    OrderId addOrder(Side side, Price price, Quantity qty,
-                     OrderType type = OrderType::LIMIT) {
+    OrderResult addOrder(Side side, Price price, Quantity qty,
+                         OrderType type = OrderType::LIMIT) {
+        if (inCallback_) return { 0, OrderStatus::REJECTED };
+        if (qty == 0)    return { 0, OrderStatus::REJECTED };
+
         std::shared_ptr<Order> order = std::make_shared<Order>();
         order->id        = nextId_++;
         order->side      = side;
@@ -48,7 +52,7 @@ public:
                 order->status = OrderStatus::CANCELLED;
                 notify(*order);
                 totalOrders_++;
-                return order->id;
+                return { order->id, OrderStatus::CANCELLED };
             }
         }
 
@@ -59,14 +63,18 @@ public:
                 order->status = OrderStatus::CANCELLED;
                 notify(*order);
             } else {
+                order->status = (order->filledQty > 0)
+                    ? OrderStatus::PARTIAL : OrderStatus::NEW;
                 insertResting(order);
             }
         }
         totalOrders_++;
-        return order->id;
+        return { order->id, order->status };
     }
 
     bool cancelOrder(OrderId id) {
+        if (inCallback_) return false;
+
         std::unordered_map<OrderId,Entry>::iterator it = orderIndex_.find(id);
         if (it == orderIndex_.end()) return false;
 
@@ -84,22 +92,74 @@ public:
         }
 
         order->status = OrderStatus::CANCELLED;
-        notify(*order);
         orderIndex_.erase(it);
+        notify(*order);
         return true;
     }
 
-    OrderId modifyOrder(OrderId id, Price newPrice, Quantity newQty) {
+    // newQty is interpreted as the new remaining quantity (our chosen convention).
+    OrderResult modifyOrder(OrderId id, Price newPrice, Quantity newQty) {
+        if (inCallback_) return { 0, OrderStatus::REJECTED };
+
         std::unordered_map<OrderId,Entry>::iterator it = orderIndex_.find(id);
-        if (it == orderIndex_.end()) return 0;
-        Side side = it->second.side;
-        cancelOrder(id);
-        return addOrder(side, newPrice, newQty, OrderType::LIMIT);
+        if (it == orderIndex_.end()) return { 0, OrderStatus::REJECTED };
+
+        if (newQty == 0) {
+            cancelOrder(id);
+            return { id, OrderStatus::CANCELLED };
+        }
+
+        Entry& e = it->second;
+        std::shared_ptr<Order> order = *(e.listIt);
+        Quantity oldRemaining = order->remainingQty();
+
+        if (newPrice == order->price && newQty <= oldRemaining) {
+            Quantity delta = oldRemaining - newQty;
+            if (delta > 0) {
+                order->qty -= delta;
+                if (e.side == Side::BUY)
+                    e.bidLevelIt->second.reduceQty(delta);
+                else
+                    e.askLevelIt->second.reduceQty(delta);
+                notify(*order);
+            }
+            return { id, order->status };
+        }
+
+        // Price change or qty increase: lose FIFO priority, keep same OrderId.
+        // Remove from current level before matching/re-inserting.
+        if (e.side == Side::BUY) {
+            PriceLevel& level = e.bidLevelIt->second;
+            level.removeOrder(e.listIt);
+            if (level.empty()) bids_.erase(e.bidLevelIt);
+        } else {
+            PriceLevel& level = e.askLevelIt->second;
+            level.removeOrder(e.listIt);
+            if (level.empty()) asks_.erase(e.askLevelIt);
+        }
+        orderIndex_.erase(it);
+
+        order->price     = newPrice;
+        order->qty       = newQty;
+        order->filledQty = 0;
+        order->status    = OrderStatus::NEW;
+        order->timestamp = nowNs();
+
+        match(order);
+        if (!order->isFilled()) {
+            order->status = (order->filledQty > 0)
+                ? OrderStatus::PARTIAL : OrderStatus::NEW;
+            insertResting(order);
+        }
+        return { id, order->status };
     }
 
     Price    bestBid()     const { return bids_.empty() ? 0 : bids_.begin()->first; }
     Price    bestAsk()     const { return asks_.empty() ? 0 : asks_.begin()->first; }
-    Price    spread()      const { return bestAsk() - bestBid(); }
+    std::optional<Price> spread() const {
+        if (bids_.empty() || asks_.empty()) return std::nullopt;
+        return asks_.begin()->first - bids_.begin()->first;
+    }
     uint64_t totalOrders() const { return totalOrders_; }
     uint64_t totalTrades() const { return totalTrades_; }
     uint64_t totalVolume() const { return totalVolume_; }
@@ -127,7 +187,8 @@ public:
                 << std::setw(11) << a.qty
                 << std::setw(8)  << a.orders << "    |\n";
         }
-        oss << "|  -- SPREAD: " << std::setw(6) << priceToStr(spread())
+        std::optional<Price> sp = spread();
+        oss << "|  -- SPREAD: " << std::setw(6) << (sp ? priceToStr(*sp) : "N/A")
             << " ------------------  |\n";
         for (size_t i = 0; i < bidLevels.size(); i++) {
             Level& b = bidLevels[i];
@@ -165,6 +226,14 @@ private:
 
     TradeCallback  tradeCallback_;
     OrderCallback  orderCallback_;
+    bool           inCallback_ { false };
+
+    struct CallbackGuard {
+        bool& flag;
+        bool  prev;
+        explicit CallbackGuard(bool& f) : flag(f), prev(f) { flag = true; }
+        ~CallbackGuard() { flag = prev; }
+    };
 
     template<typename BookSide>
     bool hasLiquidity(const BookSide& book, Side side,
@@ -221,7 +290,10 @@ private:
                 trade.qty         = fillQty;
                 trade.timestamp   = nowNs();
                 trade.symbol      = symbol_;
-                if (tradeCallback_) tradeCallback_(trade);
+                if (tradeCallback_) {
+                    CallbackGuard guard(inCallback_);
+                    tradeCallback_(trade);
+                }
 
                 if (passive->isFilled()) {
                     passive->status = OrderStatus::FILLED;
@@ -259,7 +331,10 @@ private:
     }
 
     void notify(const Order& o) {
-        if (orderCallback_) orderCallback_(o);
+        if (orderCallback_) {
+            CallbackGuard guard(inCallback_);
+            orderCallback_(o);
+        }
     }
 
     template<typename Map>
@@ -271,7 +346,7 @@ private:
             Level lv;
             lv.price  = it->first;
             lv.qty    = it->second.totalQty;
-            lv.orders = (int)const_cast<PriceLevel&>(it->second).orders().size();
+            lv.orders = (int)it->second.size();
             out.push_back(lv);
         }
         return out;
