@@ -51,6 +51,16 @@ endif()
 target_link_options(tests PRIVATE ${LOB_SANITIZER_FLAGS})
 target_link_libraries(tests PRIVATE Threads::Threads)
 
+# ── Differential Fuzzing Oracle ───────────────────────────────────────────────
+add_executable(test_differential tests/test_differential.cpp)
+target_include_directories(test_differential PRIVATE include)
+target_compile_options(test_differential PRIVATE ${LOB_WARNINGS} ${LOB_SANITIZER_FLAGS})
+if(NOT ENABLE_ASAN_UBSAN AND NOT ENABLE_TSAN)
+    target_compile_options(test_differential PRIVATE $<$<CONFIG:Release>:-O2>)
+endif()
+target_link_options(test_differential PRIVATE ${LOB_SANITIZER_FLAGS})
+target_link_libraries(test_differential PRIVATE Threads::Threads)
+
 message(STATUS "Build type:        ${CMAKE_BUILD_TYPE}")
 message(STATUS "C++ standard:      ${CMAKE_CXX_STANDARD}")
 message(STATUS "ENABLE_WERROR:     ${ENABLE_WERROR}")
