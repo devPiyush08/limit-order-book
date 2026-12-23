@@ -1,178 +1,77 @@
+# Limit Order Book (C++17)
 
-# ⚡ Limit Order Book Engine (HFT-Optimized)
+A single-symbol C++17 Limit Order Book (LOB) and price-time priority (FIFO) matching engine simulator.
 
-A **high-performance, low-latency Limit Order Book (LOB) engine** designed for **high-frequency trading (HFT) systems**.
-This project focuses on **efficient order matching, cache-friendly data structures, and real-time processing**.
+## Current Implementation
 
----
+- **Price levels:** `std::map` (descending bids, ascending asks) mapping tick price to a `PriceLevel` holding a `std::list<std::shared_ptr<Order>>`.
+- **Order lookup:** `std::unordered_map<OrderId, Entry>` storing price-level and list iterators for order cancellation and modification.
+- **Order types:** `LIMIT`, `MARKET`, `IOC`, and `FOK`.
+- **Pipeline:** `MarketDataFeed` producer thread pushes events into a single-producer, single-consumer ring buffer (`SPSCQueue`), consumed by `Engine` on the main thread.
+- **Metrics:** `LatencyTracker` (currently `std::mutex`-guarded `std::vector<uint64_t>`) and `ThroughputCounter`.
 
-## 🚀 Overview
+## Recent Correctness Fixes (`v2.0`)
 
-This engine simulates a **price-time priority matching system** used in modern financial exchanges.
-It is optimized for **throughput, latency, and deterministic behavior**, making it suitable for **performance-critical environments**.
+- Fixed `OrderBook::cancelOrder` double-subtraction of `PriceLevel::totalQty` on cancels where other orders remain at the same price level.
+- Fixed `OrderType::MARKET` orders so unfilled remainders are cancelled instead of resting at `INT64_MAX`/`INT64_MIN`.
+- Fixed `OrderType::FOK` orders by adding a crossing-liquidity pre-scan so insufficient liquidity cancels cleanly without mutating the book.
 
----
+## Project Structure
 
-## 🧠 Core Features
-
-* ⚡ Ultra-fast order matching engine
-* 📊 Price-Time Priority (FIFO within price levels)
-* 🔄 Real-time order processing
-* 📉 Efficient bid/ask book maintenance
-* 🧵 Lock-free / low-latency design components (SPSC queue)
-* 📈 Metrics tracking for performance analysis
-* 🧪 Unit-tested matching logic
-
----
-
-## 🏗 Architecture
-
-```
-                +----------------------+
-                |  MarketDataFeed      |
-                +----------+-----------+
-                           |
-                           v
-                +----------------------+
-                |      Engine          |
-                +----------+-----------+
-                           |
-        +------------------+------------------+
-        |                                     |
-        v                                     v
-+-------------------+              +-------------------+
-|   OrderBook       |              |     Metrics       |
-+-------------------+              +-------------------+
-        |
-        v
-+-------------------+
-|   PriceLevel      |
-+-------------------+
+```text
+fixed_orderbook/
+├── include/
+│   ├── Types.h
+│   ├── PriceLevel.h
+│   ├── OrderBook.h
+│   ├── SPSCQueue.h
+│   ├── MarketDataFeed.h
+│   ├── Metrics.h
+│   └── Engine.h
+├── src/
+│   └── main.cpp
+├── tests/
+│   └── test_orderbook.cpp
+├── CMakeLists.txt
+└── build.sh
 ```
 
----
+## Build & Test (macOS / Linux)
 
-## 📂 Project Structure
-
-```
-limit_order_book/
-├── fixed_orderbook/
-│   ├── include/        # Core headers (Engine, OrderBook, etc.)
-│   ├── src/            # Implementation
-│   ├── tests/          # Unit tests
-│   ├── build/          # Build artifacts
-│   ├── CMakeLists.txt  # Build config
-│   ├── build.sh        # Build script
-│   └── main.cpp        # Entry point
-```
-
----
-
-## ⚙️ Tech Stack
-
-* **Language:** C++ (Performance-oriented)
-* **Build System:** CMake
-* **Design Focus:** Low latency, cache efficiency
-* **Concurrency:** SPSC Queue (lock-free pattern)
-
----
-
-## 🧪 How to Build & Run
-
-### 🔨 Build
+### Run unit tests
 
 ```bash
 cd fixed_orderbook
-chmod +x build.sh
-./build.sh
+g++ -std=c++17 -O2 -Wall -Iinclude -pthread tests/test_orderbook.cpp -o /tmp/run_tests && /tmp/run_tests
 ```
 
-### ▶️ Run
+### Build and run the engine binary
 
 ```bash
-./orderbook
+cd fixed_orderbook
+g++ -std=c++17 -O3 -march=native -Wall -Iinclude -pthread src/main.cpp -o orderbook
+./orderbook --help
 ```
 
----
-
-## 🧪 Run Tests
+Or use CMake:
 
 ```bash
-cd tests
-./run_tests
+cd fixed_orderbook
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
 ```
 
----
+## Known Limitations & Planned Work
 
-## 📊 Example Output
+The current implementation is a correctness-focused baseline and is **not** yet benchmarked or zero-allocation:
 
-```
-BIDS            | ASKS
--------------------------------
-100 @ 5         | 101 @ 3
-99  @ 2         | 102 @ 4
-```
+- `modifyOrder` currently cancels and re-inserts with a new `OrderId`, losing FIFO time priority even on quantity reductions.
+- `spread()` returns `0` for empty sides and misleading signed values on one-sided books (planned: `std::optional<Price>`).
+- `OrderBook` still performs per-order heap allocations (`std::shared_ptr<Order>`, `std::list`, `std::map`, `std::unordered_map`, and `std::string symbol` copies).
+- `LatencyTracker` uses a `std::mutex` and an unbounded `std::vector` sorted inside `report()`.
+- `MarketDataFeed` currently emits `NEW_ORDER` events only (its internal `liveIds_` is never populated), and several `std::atomic` members and shutdown/edge-case paths still need cleanup.
+- Planned upgrades tracked on `v2.0`: differential fuzzing oracle, caller-supplied `OrderId` support, fixed-bucket latency histograms, pre-allocated order pool with intrusive doubly-linked price levels, bounded direct-indexed price array with occupancy bitmap, and standalone LOBSTER CSV replay.
 
----
+## License
 
-## ⚡ Performance Goals
-
-* Target throughput: **5,000+ ops/sec**
-* Low latency matching
-* O(log n) or better operations for order handling
-
----
-
-## 🧠 Key Concepts Implemented
-
-* Limit Order Book (LOB)
-* Matching Engine Design
-* Price-Time Priority
-* Cache-efficient data structures
-* Lock-free queues (SPSC)
-* System-level performance optimization
-
----
-
-## 🔮 Future Improvements
-
-* 🚀 Multi-threaded matching engine
-* 🌐 WebSocket live market feed
-* 💾 Persistence layer (Redis / Disk logging)
-* 📊 Real-time visualization dashboard
-* 📉 Advanced order types (IOC, FOK, Stop orders)
-
----
-
-## 🤝 Contribution
-
-Contributions are welcome!
-Feel free to open issues or submit pull requests.
-
----
-
-## 📜 License
-
-This project is open-source and available under the **MIT License**.
-
----
-
-## 👨‍💻 Author
-
-**Piyush**
-Aspiring systems engineer focused on **low-latency systems & high-performance computing**
-
----
-
-## 💀 Why This Project Stands Out
-
-This is not just a basic implementation — it reflects:
-
-* Systems-level thinking
-* Performance engineering mindset
-* Real-world trading system design
-* Scalable architecture principles
-
----
-
-⭐ If you found this useful, consider giving it a star!
+MIT License
