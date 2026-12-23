@@ -23,13 +23,18 @@ public:
     void onTrade(TradeCallback cb)        { tradeCallback_  = std::move(cb); }
     void onOrderUpdate(OrderCallback cb)  { orderCallback_  = std::move(cb); }
 
-    OrderResult addOrder(Side side, Price price, Quantity qty,
+    // Caller-supplied OrderId overload (valid IDs >= 1).
+    // Previously cancelled/filled IDs are removed from orderIndex_ and may be reused.
+    OrderResult addOrder(OrderId id, Side side, Price price, Quantity qty,
                          OrderType type = OrderType::LIMIT) {
-        if (inCallback_) return { 0, OrderStatus::REJECTED };
-        if (qty == 0)    return { 0, OrderStatus::REJECTED };
+        if (inCallback_)           return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (id == kInvalidOrderId) return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (qty == 0)              return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (orderIndex_.find(id) != orderIndex_.end())
+            return { kInvalidOrderId, OrderStatus::REJECTED };
 
         std::shared_ptr<Order> order = std::make_shared<Order>();
-        order->id        = nextId_++;
+        order->id        = id;
         order->side      = side;
         order->price     = price;
         order->qty       = qty;
@@ -70,6 +75,14 @@ public:
         }
         totalOrders_++;
         return { order->id, order->status };
+    }
+
+    // Convenience auto-ID overload (keeps existing tests concise).
+    OrderResult addOrder(Side side, Price price, Quantity qty,
+                         OrderType type = OrderType::LIMIT) {
+        if (inCallback_) return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (qty == 0)    return { kInvalidOrderId, OrderStatus::REJECTED };
+        return addOrder(nextId_++, side, price, qty, type);
     }
 
     bool cancelOrder(OrderId id) {

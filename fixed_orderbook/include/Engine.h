@@ -90,12 +90,13 @@ private:
 
     SPSCQueue<FeedEvent, 65536> queue_;
     std::vector<OrderId> liveIds_;
+    OrderId nextId_ { 1 };
 
     void processEvent(const FeedEvent& ev) {
         switch (ev.type) {
         case FeedEvent::NEW_ORDER: {
-            OrderResult res = book_.addOrder(ev.side, ev.price, ev.qty);
-            if (res.status != OrderStatus::REJECTED && res.id)
+            OrderResult res = book_.addOrder(nextId_++, ev.side, ev.price, ev.qty);
+            if (res.status != OrderStatus::REJECTED && res.id != kInvalidOrderId)
                 liveIds_.push_back(res.id);
             break;
         }

@@ -5,6 +5,7 @@
 
 // ─── Primitive aliases ────────────────────────────────────────────────────────
 using OrderId   = uint64_t;
+constexpr OrderId kInvalidOrderId = 0;
 using Price     = int64_t;   // price in ticks (e.g. 15000 = $150.00)
 using Quantity  = uint64_t;
 using Timestamp = uint64_t;  // nanoseconds since epoch

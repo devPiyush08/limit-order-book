@@ -37,13 +37,17 @@ struct LevelSnap {
 // Deliberately simple, vector-backed oracle independent of OrderBook internals.
 class ReferenceBook {
 public:
-    OrderResult addOrder(Side side, Price price, Quantity qty, OrderType type,
-                         std::vector<SimpleTrade>& outTrades) {
+    OrderResult addOrder(OrderId id, Side side, Price price, Quantity qty,
+                         OrderType type, std::vector<SimpleTrade>& outTrades) {
         outTrades.clear();
-        if (qty == 0) return { 0, OrderStatus::REJECTED };
+        if (id == kInvalidOrderId) return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (qty == 0)              return { kInvalidOrderId, OrderStatus::REJECTED };
+        for (const auto& o : resting_) {
+            if (o.id == id) return { kInvalidOrderId, OrderStatus::REJECTED };
+        }
 
         RefOrder ord;
-        ord.id        = nextId_++;
+        ord.id        = id;
         ord.side      = side;
         ord.price     = price;
         ord.qty       = qty;
@@ -216,7 +220,6 @@ private:
     };
 
     std::vector<RefOrder> resting_;
-    OrderId  nextId_      { 1 };
     uint64_t nextSeq_     { 1 };
     uint64_t totalOrders_ { 0 };
     uint64_t totalTrades_ { 0 };
@@ -445,6 +448,7 @@ void runSeed(uint64_t seed, uint64_t numOps) {
 
     std::vector<OrderId> seenIds;
     seenIds.reserve(static_cast<size_t>(numOps));
+    OrderId nextCallerId = 1;
 
     for (uint64_t op = 0; op < numOps; ++op) {
         actualTrades.clear();
@@ -458,84 +462,113 @@ void runSeed(uint64_t seed, uint64_t numOps) {
             Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
             Price px  = (opDist(rng) < 70) ? tightPxDist(rng) : widePxDist(rng);
             Quantity qty = qtyDist(rng);
+            OrderId id = nextCallerId++;
             std::ostringstream os;
-            os << "ADD " << sideStr(side) << " " << typeName(OrderType::LIMIT)
-               << " px=" << px << " qty=" << qty;
+            os << "ADD id=" << id << " " << sideStr(side) << " "
+               << typeName(OrderType::LIMIT) << " px=" << px << " qty=" << qty;
             desc = os.str();
 
-            OrderResult ar = book.addOrder(side, px, qty, OrderType::LIMIT);
-            OrderResult rr = ref.addOrder(side, px, qty, OrderType::LIMIT, refTrades);
+            OrderResult ar = book.addOrder(id, side, px, qty, OrderType::LIMIT);
+            OrderResult rr = ref.addOrder(id, side, px, qty, OrderType::LIMIT, refTrades);
             if (ar.id != rr.id || ar.status != rr.status) {
                 std::ostringstream es;
                 es << "result expected=(" << rr.id << "," << statusName(rr.status)
                    << ") actual=(" << ar.id << "," << statusName(ar.status) << ")";
                 fail(seed, op, desc, es.str());
             }
-            if (ar.id != 0) seenIds.push_back(ar.id);
+            if (ar.id != kInvalidOrderId) seenIds.push_back(ar.id);
         } else if (roll < 50) {
             // MARKET
             Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
             Quantity qty = qtyDist(rng) * (opDist(rng) < 30 ? 4 : 1);
+            OrderId id = nextCallerId++;
             std::ostringstream os;
-            os << "ADD " << sideStr(side) << " " << typeName(OrderType::MARKET)
-               << " qty=" << qty;
+            os << "ADD id=" << id << " " << sideStr(side) << " "
+               << typeName(OrderType::MARKET) << " qty=" << qty;
             desc = os.str();
 
-            OrderResult ar = book.addOrder(side, 0, qty, OrderType::MARKET);
-            OrderResult rr = ref.addOrder(side, 0, qty, OrderType::MARKET, refTrades);
+            OrderResult ar = book.addOrder(id, side, 0, qty, OrderType::MARKET);
+            OrderResult rr = ref.addOrder(id, side, 0, qty, OrderType::MARKET, refTrades);
             if (ar.id != rr.id || ar.status != rr.status) {
                 std::ostringstream es;
                 es << "result expected=(" << rr.id << "," << statusName(rr.status)
                    << ") actual=(" << ar.id << "," << statusName(ar.status) << ")";
                 fail(seed, op, desc, es.str());
             }
-            if (ar.id != 0) seenIds.push_back(ar.id);
+            if (ar.id != kInvalidOrderId) seenIds.push_back(ar.id);
         } else if (roll < 58) {
             // IOC
             Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
             Price px  = widePxDist(rng);
             Quantity qty = qtyDist(rng);
+            OrderId id = nextCallerId++;
             std::ostringstream os;
-            os << "ADD " << sideStr(side) << " " << typeName(OrderType::IOC)
-               << " px=" << px << " qty=" << qty;
+            os << "ADD id=" << id << " " << sideStr(side) << " "
+               << typeName(OrderType::IOC) << " px=" << px << " qty=" << qty;
             desc = os.str();
 
-            OrderResult ar = book.addOrder(side, px, qty, OrderType::IOC);
-            OrderResult rr = ref.addOrder(side, px, qty, OrderType::IOC, refTrades);
+            OrderResult ar = book.addOrder(id, side, px, qty, OrderType::IOC);
+            OrderResult rr = ref.addOrder(id, side, px, qty, OrderType::IOC, refTrades);
             if (ar.id != rr.id || ar.status != rr.status) {
                 std::ostringstream es;
                 es << "result expected=(" << rr.id << "," << statusName(rr.status)
                    << ") actual=(" << ar.id << "," << statusName(ar.status) << ")";
                 fail(seed, op, desc, es.str());
             }
-            if (ar.id != 0) seenIds.push_back(ar.id);
+            if (ar.id != kInvalidOrderId) seenIds.push_back(ar.id);
         } else if (roll < 66) {
             // FOK
             Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
             Price px  = tightPxDist(rng);
             Quantity qty = qtyDist(rng) * (opDist(rng) < 40 ? 3 : 1);
+            OrderId id = nextCallerId++;
             std::ostringstream os;
-            os << "ADD " << sideStr(side) << " " << typeName(OrderType::FOK)
-               << " px=" << px << " qty=" << qty;
+            os << "ADD id=" << id << " " << sideStr(side) << " "
+               << typeName(OrderType::FOK) << " px=" << px << " qty=" << qty;
             desc = os.str();
 
-            OrderResult ar = book.addOrder(side, px, qty, OrderType::FOK);
-            OrderResult rr = ref.addOrder(side, px, qty, OrderType::FOK, refTrades);
+            OrderResult ar = book.addOrder(id, side, px, qty, OrderType::FOK);
+            OrderResult rr = ref.addOrder(id, side, px, qty, OrderType::FOK, refTrades);
             if (ar.id != rr.id || ar.status != rr.status) {
                 std::ostringstream es;
                 es << "result expected=(" << rr.id << "," << statusName(rr.status)
                    << ") actual=(" << ar.id << "," << statusName(ar.status) << ")";
                 fail(seed, op, desc, es.str());
             }
-            if (ar.id != 0) seenIds.push_back(ar.id);
-        } else if (roll < 70) {
+            if (ar.id != kInvalidOrderId) seenIds.push_back(ar.id);
+        } else if (roll < 68) {
             // qty == 0 rejection
             Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
             Price px  = tightPxDist(rng);
-            desc = std::string("ADD ") + sideStr(side) + " LIMIT qty=0";
+            OrderId id = nextCallerId++;
+            desc = std::string("ADD id=") + std::to_string(id) + " " +
+                   sideStr(side) + " LIMIT qty=0";
 
-            OrderResult ar = book.addOrder(side, px, 0, OrderType::LIMIT);
-            OrderResult rr = ref.addOrder(side, px, 0, OrderType::LIMIT, refTrades);
+            OrderResult ar = book.addOrder(id, side, px, 0, OrderType::LIMIT);
+            OrderResult rr = ref.addOrder(id, side, px, 0, OrderType::LIMIT, refTrades);
+            if (ar.id != rr.id || ar.status != rr.status) {
+                std::ostringstream es;
+                es << "result expected=(" << rr.id << "," << statusName(rr.status)
+                   << ") actual=(" << ar.id << "," << statusName(ar.status) << ")";
+                fail(seed, op, desc, es.str());
+            }
+        } else if (roll < 70) {
+            // kInvalidOrderId == 0 or duplicate/reused seen ID
+            Side side = sideDist(rng) == 0 ? Side::BUY : Side::SELL;
+            Price px  = tightPxDist(rng);
+            Quantity qty = qtyDist(rng);
+            OrderId id = kInvalidOrderId;
+            if (!seenIds.empty() && opDist(rng) < 70) {
+                std::uniform_int_distribution<size_t> idDist(0, seenIds.size() - 1);
+                id = seenIds[idDist(rng)];
+            }
+            std::ostringstream os;
+            os << "ADD(BAD/DUP) id=" << id << " " << sideStr(side)
+               << " LIMIT px=" << px << " qty=" << qty;
+            desc = os.str();
+
+            OrderResult ar = book.addOrder(id, side, px, qty, OrderType::LIMIT);
+            OrderResult rr = ref.addOrder(id, side, px, qty, OrderType::LIMIT, refTrades);
             if (ar.id != rr.id || ar.status != rr.status) {
                 std::ostringstream es;
                 es << "result expected=(" << rr.id << "," << statusName(rr.status)

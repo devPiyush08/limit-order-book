@@ -306,6 +306,44 @@ TEST(modify_order_semantics) {
     }
 }
 
+TEST(caller_supplied_order_id) {
+    OrderBook book("TEST");
+
+    // Invalid ID (0) rejected without mutating book or counters
+    auto bad = book.addOrder(kInvalidOrderId, Side::BUY, 10000, 10);
+    ASSERT(bad.status == OrderStatus::REJECTED);
+    ASSERT_EQ(bad.id, kInvalidOrderId);
+    ASSERT_EQ(book.totalOrders(), (uint64_t)0);
+    ASSERT_EQ(book.bestBid(), 0);
+
+    // Valid explicit ID rests cleanly
+    auto ok = book.addOrder(42, Side::BUY, 10000, 10);
+    ASSERT(ok.status == OrderStatus::NEW);
+    ASSERT_EQ(ok.id, (OrderId)42);
+    ASSERT_EQ(book.totalOrders(), (uint64_t)1);
+
+    // Duplicate live ID rejected without mutating book or counters
+    auto dup = book.addOrder(42, Side::SELL, 9990, 20);
+    ASSERT(dup.status == OrderStatus::REJECTED);
+    ASSERT_EQ(dup.id, kInvalidOrderId);
+    ASSERT_EQ(book.totalOrders(), (uint64_t)1);
+    ASSERT_EQ(book.bestAsk(), 0);
+    ASSERT_EQ(book.topBids(1)[0].qty, (Quantity)10);
+
+    // Reuse after cancel succeeds
+    ASSERT(book.cancelOrder(42));
+    auto reuseCancel = book.addOrder(42, Side::SELL, 10050, 15);
+    ASSERT(reuseCancel.status == OrderStatus::NEW);
+    ASSERT_EQ(reuseCancel.id, (OrderId)42);
+
+    // Reuse after fill succeeds
+    auto fillRes = book.addOrder(99, Side::BUY, 10050, 15);
+    ASSERT(fillRes.status == OrderStatus::FILLED);
+    auto reuseFill = book.addOrder(42, Side::BUY, 10000, 5);
+    ASSERT(reuseFill.status == OrderStatus::NEW);
+    ASSERT_EQ(reuseFill.id, (OrderId)42);
+}
+
 TEST(callback_reentrancy_guard) {
     // Re-entrant mutators inside callbacks are rejected cleanly without corruption
     {
@@ -489,6 +527,7 @@ int main() {
     RUN(order_result_statuses);
     RUN(spread_edge_cases);
     RUN(modify_order_semantics);
+    RUN(caller_supplied_order_id);
     RUN(callback_reentrancy_guard);
     RUN(fok_all_or_nothing);
     RUN(market_order);
