@@ -63,6 +63,37 @@ TEST(cancel_order) {
     ASSERT_EQ(book.bestBid(), 0);
 }
 
+TEST(cancel_level_qty_accounting) {
+    // Case 1: cancel smaller order (5) from 5 + 7 at same price -> expect 7
+    {
+        OrderBook book("TEST");
+        auto id5 = book.addOrder(Side::BUY, 10000, 5);
+        book.addOrder(Side::BUY, 10000, 7);
+        ASSERT(book.cancelOrder(id5));
+
+        auto bids = book.topBids(1);
+        ASSERT_EQ(bids.size(), (size_t)1);
+        ASSERT_EQ(bids[0].price, 10000);
+        ASSERT_EQ(bids[0].orders, 1);
+        ASSERT_EQ(bids[0].qty, (Quantity)7);
+    }
+
+    // Case 2: cancel larger order (7) from 5 + 7 at same price -> expect 5
+    // With double-subtraction, 12 - 7 - 7 underflows uint64_t.
+    {
+        OrderBook book("TEST");
+        book.addOrder(Side::BUY, 10000, 5);
+        auto id7 = book.addOrder(Side::BUY, 10000, 7);
+        ASSERT(book.cancelOrder(id7));
+
+        auto bids = book.topBids(1);
+        ASSERT_EQ(bids.size(), (size_t)1);
+        ASSERT_EQ(bids[0].price, 10000);
+        ASSERT_EQ(bids[0].orders, 1);
+        ASSERT_EQ(bids[0].qty, (Quantity)5);
+    }
+}
+
 TEST(price_priority) {
     // Better-priced orders should trade first
     OrderBook book("TEST");
@@ -102,6 +133,56 @@ TEST(ioc_order) {
     ASSERT_EQ(book.bestBid(), 0);   // IOC shouldn't rest
 }
 
+TEST(fok_all_or_nothing) {
+    // (a) Insufficient liquidity (only 5 available for FOK 10) -> no fill, untouched
+    {
+        OrderBook book("TEST");
+        int trades = 0;
+        book.onTrade([&](const Trade&) { ++trades; });
+        book.addOrder(Side::SELL, 10000, 5);
+        book.addOrder(Side::BUY, 10000, 10, OrderType::FOK);
+        ASSERT_EQ(trades, 0);
+        auto asks = book.topAsks(1);
+        ASSERT_EQ(asks.size(), (size_t)1);
+        ASSERT_EQ(asks[0].price, 10000);
+        ASSERT_EQ(asks[0].qty, (Quantity)5);
+        ASSERT_EQ(book.bestBid(), 0);
+    }
+
+    // (b) 6 at limit + 10 above limit -> only 6 crossable, no fill, untouched
+    {
+        OrderBook book("TEST");
+        int trades = 0;
+        book.onTrade([&](const Trade&) { ++trades; });
+        book.addOrder(Side::SELL, 10000, 6);
+        book.addOrder(Side::SELL, 10010, 10);
+        book.addOrder(Side::BUY, 10000, 10, OrderType::FOK);
+        ASSERT_EQ(trades, 0);
+        auto asks = book.topAsks(2);
+        ASSERT_EQ(asks.size(), (size_t)2);
+        ASSERT_EQ(asks[0].price, 10000);
+        ASSERT_EQ(asks[0].qty, (Quantity)6);
+        ASSERT_EQ(asks[1].price, 10010);
+        ASSERT_EQ(asks[1].qty, (Quantity)10);
+        ASSERT_EQ(book.bestBid(), 0);
+    }
+
+    // (c) 6 + 4 at/below limit -> fully fills, book cleared
+    {
+        OrderBook book("TEST");
+        int trades = 0;
+        Quantity filled = 0;
+        book.onTrade([&](const Trade& t) { ++trades; filled += t.qty; });
+        book.addOrder(Side::SELL, 9990, 6);
+        book.addOrder(Side::SELL, 10000, 4);
+        book.addOrder(Side::BUY, 10000, 10, OrderType::FOK);
+        ASSERT_EQ(trades, 2);
+        ASSERT_EQ(filled, (Quantity)10);
+        ASSERT_EQ(book.bestAsk(), 0);
+        ASSERT_EQ(book.bestBid(), 0);
+    }
+}
+
 TEST(market_order) {
     OrderBook book("TEST");
     int trades = 0;
@@ -109,6 +190,27 @@ TEST(market_order) {
     book.addOrder(Side::SELL, 10000, 100);
     book.addOrder(Side::BUY,  0, 100, OrderType::MARKET);
     ASSERT_EQ(trades, 1);
+}
+
+TEST(market_unfilled_does_not_rest) {
+    // Case 1: Empty book -> MARKET BUY must not rest
+    {
+        OrderBook book("TEST");
+        book.addOrder(Side::BUY, 0, 10, OrderType::MARKET);
+        ASSERT_EQ(book.bestBid(), 0);
+        ASSERT(book.topBids(1).empty());
+    }
+
+    // Case 2: Thin book (SELL qty 5) -> MARKET BUY qty 10 clears ask and
+    // unfilled remainder must not rest on bid side
+    {
+        OrderBook book("TEST");
+        book.addOrder(Side::SELL, 10000, 5);
+        book.addOrder(Side::BUY, 0, 10, OrderType::MARKET);
+        ASSERT_EQ(book.bestAsk(), 0);
+        ASSERT_EQ(book.bestBid(), 0);
+        ASSERT(book.topBids(1).empty());
+    }
 }
 
 TEST(multi_level_exhaustion) {
@@ -154,10 +256,13 @@ int main() {
     RUN(full_match);
     RUN(partial_match);
     RUN(cancel_order);
+    RUN(cancel_level_qty_accounting);
     RUN(price_priority);
     RUN(time_priority_fifo);
     RUN(ioc_order);
+    RUN(fok_all_or_nothing);
     RUN(market_order);
+    RUN(market_unfilled_does_not_rest);
     RUN(multi_level_exhaustion);
     RUN(throughput_5k);
 
