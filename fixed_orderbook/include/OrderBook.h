@@ -4,10 +4,12 @@
 #include "PriceLevel.h"
 
 #include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <iomanip>
 #include <limits>
-#include <map>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -16,11 +18,24 @@
 
 class OrderBook {
 public:
+    static constexpr size_t kDefaultNumTicks = 65536;
+    static constexpr Price  kDefaultMinPrice = 0;
+    static constexpr size_t kInvalidTick     = std::numeric_limits<size_t>::max();
+
     using TradeCallback = std::function<void(const Trade&)>;
     using OrderCallback = std::function<void(const Order&)>;
 
-    explicit OrderBook(std::string symbol, size_t maxOrders = kDefaultMaxOrders)
-        : symbol_(std::move(symbol)), pool_(maxOrders)
+    explicit OrderBook(std::string symbol,
+                       size_t maxOrders = kDefaultMaxOrders,
+                       Price  minPrice  = kDefaultMinPrice,
+                       size_t numTicks  = kDefaultNumTicks)
+        : symbol_(std::move(symbol)),
+          pool_(maxOrders),
+          minPrice_(minPrice),
+          numTicks_(numTicks > 0 ? numTicks : kDefaultNumTicks),
+          maxPrice_(minPrice_ + static_cast<Price>(numTicks_ - 1)),
+          bids_(numTicks_, minPrice_),
+          asks_(numTicks_, minPrice_)
     {
         orderIndex_.reserve(maxOrders);
     }
@@ -35,6 +50,8 @@ public:
         if (inCallback_)           return { kInvalidOrderId, OrderStatus::REJECTED };
         if (id == kInvalidOrderId) return { kInvalidOrderId, OrderStatus::REJECTED };
         if (qty == 0)              return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (type != OrderType::MARKET && !inPriceRange(price))
+            return { kInvalidOrderId, OrderStatus::REJECTED };
         if (orderIndex_.find(id) != orderIndex_.end())
             return { kInvalidOrderId, OrderStatus::REJECTED };
 
@@ -60,9 +77,9 @@ public:
         }
 
         if (type == OrderType::FOK) {
-            bool canFill = (side == Side::BUY)
-                ? hasLiquidity(asks_, side, order.price, order.qty)
-                : hasLiquidity(bids_, side, order.price, order.qty);
+            const bool canFill = (side == Side::BUY)
+                ? hasLiquidityAsks(order.price, order.qty)
+                : hasLiquidityBids(order.price, order.qty);
             if (!canFill) {
                 order.status = OrderStatus::CANCELLED;
                 notify(order);
@@ -93,6 +110,8 @@ public:
                          OrderType type = OrderType::LIMIT) {
         if (inCallback_) return { kInvalidOrderId, OrderStatus::REJECTED };
         if (qty == 0)    return { kInvalidOrderId, OrderStatus::REJECTED };
+        if (type != OrderType::MARKET && !inPriceRange(price))
+            return { kInvalidOrderId, OrderStatus::REJECTED };
         return addOrder(nextId_++, side, price, qty, type);
     }
 
@@ -102,17 +121,27 @@ public:
         auto it = orderIndex_.find(id);
         if (it == orderIndex_.end()) return false;
 
-        Entry e = it->second;
+        const Entry e = it->second;
         Order cancelled = pool_.get(e.poolIdx).order;
 
         if (e.side == Side::BUY) {
-            PriceLevel& level = e.bidLevelIt->second;
+            PriceLevel& level = bids_.levels[e.tickIdx];
             level.erase(pool_, e.poolIdx);
-            if (level.empty()) bids_.erase(e.bidLevelIt);
+            if (level.empty()) {
+                bids_.clearBit(e.tickIdx);
+                if (e.tickIdx == bids_.bestIdx) {
+                    bids_.bestIdx = bids_.findPrevSet(e.tickIdx);
+                }
+            }
         } else {
-            PriceLevel& level = e.askLevelIt->second;
+            PriceLevel& level = asks_.levels[e.tickIdx];
             level.erase(pool_, e.poolIdx);
-            if (level.empty()) asks_.erase(e.askLevelIt);
+            if (level.empty()) {
+                asks_.clearBit(e.tickIdx);
+                if (e.tickIdx == asks_.bestIdx) {
+                    asks_.bestIdx = asks_.findNextSet(e.tickIdx);
+                }
+            }
         }
 
         cancelled.status = OrderStatus::CANCELLED;
@@ -134,7 +163,10 @@ public:
             return { id, OrderStatus::CANCELLED };
         }
 
-        Entry e = it->second;
+        // Validate newPrice bounds BEFORE mutating any existing live order.
+        if (!inPriceRange(newPrice)) return { kInvalidOrderId, OrderStatus::REJECTED };
+
+        const Entry e = it->second;
         Order& live = pool_.get(e.poolIdx).order;
         const Quantity oldRemaining = live.remainingQty();
 
@@ -143,9 +175,9 @@ public:
             if (delta > 0) {
                 live.qty -= delta;
                 if (e.side == Side::BUY)
-                    e.bidLevelIt->second.reduceQty(delta);
+                    bids_.levels[e.tickIdx].reduceQty(delta);
                 else
-                    e.askLevelIt->second.reduceQty(delta);
+                    asks_.levels[e.tickIdx].reduceQty(delta);
                 notify(live);
             }
             return { id, live.status };
@@ -154,13 +186,23 @@ public:
         // Price change or qty increase: lose FIFO priority, keep same OrderId.
         Order order = live;
         if (e.side == Side::BUY) {
-            PriceLevel& level = e.bidLevelIt->second;
+            PriceLevel& level = bids_.levels[e.tickIdx];
             level.erase(pool_, e.poolIdx);
-            if (level.empty()) bids_.erase(e.bidLevelIt);
+            if (level.empty()) {
+                bids_.clearBit(e.tickIdx);
+                if (e.tickIdx == bids_.bestIdx) {
+                    bids_.bestIdx = bids_.findPrevSet(e.tickIdx);
+                }
+            }
         } else {
-            PriceLevel& level = e.askLevelIt->second;
+            PriceLevel& level = asks_.levels[e.tickIdx];
             level.erase(pool_, e.poolIdx);
-            if (level.empty()) asks_.erase(e.askLevelIt);
+            if (level.empty()) {
+                asks_.clearBit(e.tickIdx);
+                if (e.tickIdx == asks_.bestIdx) {
+                    asks_.bestIdx = asks_.findNextSet(e.tickIdx);
+                }
+            }
         }
         orderIndex_.erase(it);
         pool_.deallocate(e.poolIdx);
@@ -180,23 +222,56 @@ public:
         return { id, order.status };
     }
 
-    Price    bestBid()      const { return bids_.empty() ? 0 : bids_.begin()->first; }
-    Price    bestAsk()      const { return asks_.empty() ? 0 : asks_.begin()->first; }
-    std::optional<Price> spread() const {
-        if (bids_.empty() || asks_.empty()) return std::nullopt;
-        return asks_.begin()->first - bids_.begin()->first;
+    Price bestBid() const {
+        return (bids_.bestIdx == kInvalidTick) ? 0 : tickToPrice(bids_.bestIdx);
     }
+    Price bestAsk() const {
+        return (asks_.bestIdx == kInvalidTick) ? 0 : tickToPrice(asks_.bestIdx);
+    }
+    std::optional<Price> spread() const {
+        if (bids_.bestIdx == kInvalidTick || asks_.bestIdx == kInvalidTick)
+            return std::nullopt;
+        return tickToPrice(asks_.bestIdx) - tickToPrice(bids_.bestIdx);
+    }
+
     uint64_t totalOrders()  const { return totalOrders_; }
     uint64_t totalTrades()  const { return totalTrades_; }
     uint64_t totalVolume()  const { return totalVolume_; }
     size_t   poolInUse()    const { return pool_.inUse(); }
     size_t   poolFree()     const { return pool_.freeCount(); }
     size_t   poolCapacity() const { return pool_.capacity(); }
+    Price    minPrice()     const { return minPrice_; }
+    Price    maxPrice()     const { return maxPrice_; }
+    size_t   numTicks()     const { return numTicks_; }
     const std::string& symbol() const { return symbol_; }
 
     struct Level { Price price; Quantity qty; int orders; };
-    std::vector<Level> topBids(int n = 5) const { return topLevels(bids_, n); }
-    std::vector<Level> topAsks(int n = 5) const { return topLevels(asks_, n); }
+
+    std::vector<Level> topBids(int n = 5) const {
+        std::vector<Level> out;
+        if (n <= 0 || bids_.bestIdx == kInvalidTick) return out;
+        out.reserve(static_cast<size_t>(n));
+        size_t idx = bids_.bestIdx;
+        while (idx != kInvalidTick && static_cast<int>(out.size()) < n) {
+            const PriceLevel& lv = bids_.levels[idx];
+            out.push_back({ tickToPrice(idx), lv.totalQty, static_cast<int>(lv.size()) });
+            idx = bids_.findPrevSet(idx);
+        }
+        return out;
+    }
+
+    std::vector<Level> topAsks(int n = 5) const {
+        std::vector<Level> out;
+        if (n <= 0 || asks_.bestIdx == kInvalidTick) return out;
+        out.reserve(static_cast<size_t>(n));
+        size_t idx = asks_.bestIdx;
+        while (idx != kInvalidTick && static_cast<int>(out.size()) < n) {
+            const PriceLevel& lv = asks_.levels[idx];
+            out.push_back({ tickToPrice(idx), lv.totalQty, static_cast<int>(lv.size()) });
+            idx = asks_.findNextSet(idx);
+        }
+        return out;
+    }
 
     std::string toString(int depth = 5) const {
         std::ostringstream oss;
@@ -233,20 +308,78 @@ public:
     }
 
 private:
-    using BidMap = std::map<Price, PriceLevel, std::greater<Price>>;
-    using AskMap = std::map<Price, PriceLevel, std::less<Price>>;
+    struct BookSide {
+        std::vector<PriceLevel> levels;
+        std::vector<uint64_t>   bitmap;
+        size_t                  bestIdx { kInvalidTick };
+
+        BookSide(size_t numTicks, Price minPx)
+            : levels(numTicks),
+              bitmap((numTicks + 63) / 64, 0ULL)
+        {
+            for (size_t i = 0; i < numTicks; ++i) {
+                levels[i].price = minPx + static_cast<Price>(i);
+            }
+        }
+
+        void setBit(size_t idx)   { bitmap[idx >> 6] |= (1ULL << (idx & 63)); }
+        void clearBit(size_t idx) { bitmap[idx >> 6] &= ~(1ULL << (idx & 63)); }
+
+        // Highest set bit strictly below `idx` (assumes `idx` bit was cleared if searching next best).
+        size_t findPrevSet(size_t idx) const {
+            size_t w = idx >> 6;
+            const uint32_t bit = static_cast<uint32_t>(idx & 63);
+            if (bit > 0) {
+                const uint64_t mask = (~0ULL) >> (64 - bit);
+                const uint64_t word = bitmap[w] & mask;
+                if (word != 0) {
+                    return (w << 6) + static_cast<size_t>(63 - __builtin_clzll(word));
+                }
+            }
+            while (w > 0) {
+                --w;
+                const uint64_t word = bitmap[w];
+                if (word != 0) {
+                    return (w << 6) + static_cast<size_t>(63 - __builtin_clzll(word));
+                }
+            }
+            return kInvalidTick;
+        }
+
+        // Lowest set bit strictly above `idx` (assumes `idx` bit was cleared if searching next best).
+        size_t findNextSet(size_t idx) const {
+            size_t w = idx >> 6;
+            const uint32_t bit = static_cast<uint32_t>(idx & 63);
+            if (bit < 63) {
+                const uint64_t mask = (~0ULL) << (bit + 1);
+                const uint64_t word = bitmap[w] & mask;
+                if (word != 0) {
+                    return (w << 6) + static_cast<size_t>(__builtin_ctzll(word));
+                }
+            }
+            for (++w; w < bitmap.size(); ++w) {
+                const uint64_t word = bitmap[w];
+                if (word != 0) {
+                    return (w << 6) + static_cast<size_t>(__builtin_ctzll(word));
+                }
+            }
+            return kInvalidTick;
+        }
+    };
 
     struct Entry {
-        BidMap::iterator bidLevelIt;
-        AskMap::iterator askLevelIt;
-        uint32_t         poolIdx { kNullIdx };
-        Side             side    { Side::BUY };
+        size_t   tickIdx { kInvalidTick };
+        uint32_t poolIdx { kNullIdx };
+        Side     side    { Side::BUY };
     };
 
     std::string symbol_;
     OrderPool   pool_;
-    BidMap      bids_;
-    AskMap      asks_;
+    Price       minPrice_;
+    size_t      numTicks_;
+    Price       maxPrice_;
+    BookSide    bids_;
+    BookSide    asks_;
     // Note: std::unordered_map::reserve() only pre-allocates buckets; inserts
     // still allocate nodes. Zero-allocation here applies only to OrderPool & PriceLevel.
     std::unordered_map<OrderId, Entry> orderIndex_;
@@ -267,41 +400,65 @@ private:
         ~CallbackGuard() { flag = prev; }
     };
 
-    template<typename BookSide>
-    bool hasLiquidity(const BookSide& book, Side side,
-                      Price limitPrice, Quantity needed) const {
+    bool inPriceRange(Price p) const {
+        return p >= minPrice_ && p <= maxPrice_;
+    }
+
+    size_t priceToTick(Price p) const {
+        assert(inPriceRange(p));
+        return static_cast<size_t>(p - minPrice_);
+    }
+
+    Price tickToPrice(size_t idx) const {
+        return minPrice_ + static_cast<Price>(idx);
+    }
+
+    bool hasLiquidityAsks(Price limitPrice, Quantity needed) const {
         Quantity avail = 0;
-        for (const auto& kv : book) {
-            Price levelPx = kv.first;
-            bool crosses = (side == Side::BUY)
-                ? (limitPrice >= levelPx)
-                : (limitPrice <= levelPx);
-            if (!crosses) break;
-            if (kv.second.totalQty >= needed - avail) return true;
-            avail += kv.second.totalQty;
+        size_t idx = asks_.bestIdx;
+        while (idx != kInvalidTick) {
+            const Price levelPx = tickToPrice(idx);
+            if (limitPrice < levelPx) break;
+            const Quantity lvQty = asks_.levels[idx].totalQty;
+            if (lvQty >= needed - avail) return true;
+            avail += lvQty;
+            idx = asks_.findNextSet(idx);
+        }
+        return false;
+    }
+
+    bool hasLiquidityBids(Price limitPrice, Quantity needed) const {
+        Quantity avail = 0;
+        size_t idx = bids_.bestIdx;
+        while (idx != kInvalidTick) {
+            const Price levelPx = tickToPrice(idx);
+            if (limitPrice > levelPx) break;
+            const Quantity lvQty = bids_.levels[idx].totalQty;
+            if (lvQty >= needed - avail) return true;
+            avail += lvQty;
+            idx = bids_.findPrevSet(idx);
         }
         return false;
     }
 
     void match(Order& aggressor) {
         if (aggressor.side == Side::BUY)
-            matchAgainst(aggressor, asks_);
+            matchAgainst(aggressor, asks_, true);
         else
-            matchAgainst(aggressor, bids_);
+            matchAgainst(aggressor, bids_, false);
     }
 
-    template<typename BookSide>
-    void matchAgainst(Order& aggressor, BookSide& book) {
-        while (!aggressor.isFilled() && !book.empty()) {
-            auto levelIt = book.begin();
-            Price levelPx = levelIt->first;
+    void matchAgainst(Order& aggressor, BookSide& book, bool isAskSide) {
+        while (!aggressor.isFilled() && book.bestIdx != kInvalidTick) {
+            const size_t idx = book.bestIdx;
+            const Price levelPx = tickToPrice(idx);
 
-            bool crosses = (aggressor.side == Side::BUY)
+            const bool crosses = (aggressor.side == Side::BUY)
                 ? (aggressor.price >= levelPx)
                 : (aggressor.price <= levelPx);
             if (!crosses) break;
 
-            PriceLevel& level = levelIt->second;
+            PriceLevel& level = book.levels[idx];
 
             while (!aggressor.isFilled() && !level.empty()) {
                 const uint32_t pasIdx = level.front();
@@ -343,7 +500,12 @@ private:
                     ? OrderStatus::FILLED : OrderStatus::PARTIAL;
                 notify(aggressor);
             }
-            if (level.empty()) book.erase(levelIt);
+
+            if (level.empty()) {
+                book.clearBit(idx);
+                book.bestIdx = isAskSide ? book.findNextSet(idx)
+                                         : book.findPrevSet(idx);
+            }
         }
     }
 
@@ -352,17 +514,24 @@ private:
         assert(slot != kNullIdx);
         pool_.get(slot).order = order;
 
+        const size_t idx = priceToTick(order.price);
         Entry e;
-        e.side    = order.side;
+        e.tickIdx = idx;
         e.poolIdx = slot;
+        e.side    = order.side;
+
         if (order.side == Side::BUY) {
-            auto res = bids_.emplace(order.price, PriceLevel(order.price));
-            e.bidLevelIt = res.first;
-            res.first->second.pushBack(pool_, slot);
+            bids_.levels[idx].pushBack(pool_, slot);
+            bids_.setBit(idx);
+            if (bids_.bestIdx == kInvalidTick || idx > bids_.bestIdx) {
+                bids_.bestIdx = idx;
+            }
         } else {
-            auto res = asks_.emplace(order.price, PriceLevel(order.price));
-            e.askLevelIt = res.first;
-            res.first->second.pushBack(pool_, slot);
+            asks_.levels[idx].pushBack(pool_, slot);
+            asks_.setBit(idx);
+            if (asks_.bestIdx == kInvalidTick || idx < asks_.bestIdx) {
+                asks_.bestIdx = idx;
+            }
         }
         orderIndex_[order.id] = e;
     }
@@ -372,21 +541,6 @@ private:
             CallbackGuard guard(inCallback_);
             orderCallback_(o);
         }
-    }
-
-    template<typename Map>
-    std::vector<Level> topLevels(const Map& m, int n) const {
-        std::vector<Level> out;
-        out.reserve(static_cast<size_t>(n > 0 ? n : 0));
-        for (const auto& kv : m) {
-            if (static_cast<int>(out.size()) >= n) break;
-            Level lv;
-            lv.price  = kv.first;
-            lv.qty    = kv.second.totalQty;
-            lv.orders = static_cast<int>(kv.second.size());
-            out.push_back(lv);
-        }
-        return out;
     }
 
     static std::string priceToStr(Price p) {
