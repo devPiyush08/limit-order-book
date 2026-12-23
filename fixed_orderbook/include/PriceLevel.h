@@ -1,46 +1,67 @@
 #pragma once
+#include "OrderPool.h"
 #include "Types.h"
-#include <list>
-#include <unordered_map>
-#include <memory>
+#include <cassert>
+#include <cstddef>
 
 // ─── PriceLevel ───────────────────────────────────────────────────────────────
-// Each price point holds a FIFO queue of orders.
-// All operations are O(1).
+// Intrusive doubly-linked FIFO queue backed by OrderPool uint32_t indices.
+// All operations are O(1) with zero heap allocations.
 class PriceLevel {
 public:
-    using OrderList = std::list<std::shared_ptr<Order>>;
-    using Iterator  = OrderList::iterator;
+    Price    price      { 0 };
+    Quantity totalQty   { 0 };
+    uint32_t head       { kNullIdx };
+    uint32_t tail       { kNullIdx };
+    size_t   orderCount { 0 };
 
-    Price    price;
-    Quantity totalQty { 0 };
+    explicit PriceLevel(Price p = 0) : price(p) {}
 
-    explicit PriceLevel(Price p) : price(p) {}
-
-    // Add order to back of queue – O(1)
-    Iterator addOrder(std::shared_ptr<Order> order) {
-        totalQty += order->remainingQty();
-        orders_.push_back(order);
-        return std::prev(orders_.end());
+    // Append order index to back of queue – O(1)
+    void pushBack(OrderPool& pool, uint32_t idx) {
+        OrderNode& node = pool.get(idx);
+        node.prev = tail;
+        node.next = kNullIdx;
+        if (tail != kNullIdx) {
+            pool.get(tail).next = idx;
+        } else {
+            head = idx;
+        }
+        tail = idx;
+        totalQty += node.order.remainingQty();
+        orderCount++;
     }
 
-    // Remove order by iterator – O(1)
-    void removeOrder(Iterator it) {
-        totalQty -= (*it)->remainingQty();
-        orders_.erase(it);
+    // Remove order index from queue – O(1)
+    void erase(OrderPool& pool, uint32_t idx) {
+        OrderNode& node = pool.get(idx);
+        const Quantity rem = node.order.remainingQty();
+        assert(totalQty >= rem);
+        totalQty -= rem;
+
+        if (node.prev != kNullIdx) {
+            pool.get(node.prev).next = node.next;
+        } else {
+            head = node.next;
+        }
+        if (node.next != kNullIdx) {
+            pool.get(node.next).prev = node.prev;
+        } else {
+            tail = node.prev;
+        }
+        node.prev = kNullIdx;
+        node.next = kNullIdx;
+        assert(orderCount > 0);
+        orderCount--;
     }
 
-    // Reduce qty (partial fill) – O(1)
+    // Reduce aggregate qty (partial fill / in-place qty reduction) – O(1)
     void reduceQty(Quantity qty) {
         if (totalQty >= qty) totalQty -= qty;
         else                 totalQty  = 0;
     }
 
-    bool             empty()  const { return orders_.empty(); }
-    size_t           size()   const { return orders_.size(); }
-    OrderList&       orders()       { return orders_; }
-    const OrderList& orders() const { return orders_; }
-
-private:
-    OrderList orders_;
+    uint32_t front() const { return head; }
+    bool     empty() const { return orderCount == 0; }
+    size_t   size()  const { return orderCount; }
 };
